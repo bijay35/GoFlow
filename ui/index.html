@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GoFlow</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <!-- Sidebar -->
+    <nav class="sidebar">
+      <div class="sidebar-header">
+        <h1>GoFlow</h1>
+        <span class="subtitle">GoPro Video Manager</span>
+      </div>
+      <ul class="nav-list">
+        <li><a href="#" data-view="copy" class="nav-item active">
+          <span class="icon">&#128230;</span> Copy
+        </a></li>
+        <li><a href="#" data-view="merge" class="nav-item">
+          <span class="icon">&#128279;</span> Merge
+        </a></li>
+        <li><a href="#" data-view="copy-merge" class="nav-item">
+          <span class="icon">&#9654;</span> Copy + Merge
+        </a></li>
+        <li><a href="#" data-view="corruption" class="nav-item">
+          <span class="icon">&#128737;</span> Check Files
+        </a></li>
+        <li><a href="#" data-view="telemetry" class="nav-item">
+          <span class="icon">&#128225;</span> Telemetry
+        </a></li>
+        <li class="nav-separator"></li>
+        <li><a href="#" data-view="history" class="nav-item">
+          <span class="icon">&#128336;</span> History
+        </a></li>
+        <li><a href="#" data-view="settings" class="nav-item">
+          <span class="icon">&#9881;</span> Settings
+        </a></li>
+      </ul>
+    </nav>
+
+    <!-- Main Content -->
+    <main class="content" id="content">
+      <!-- Views are rendered here by app.js -->
+    </main>
+  </div>
+
+  <!-- Templates -->
+
+  <template id="tmpl-copy">
+    <div class="view">
+      <div class="view-header">
+        <h2>Copy Videos</h2>
+        <p class="view-desc">Copy videos from GoPro SD card to a destination folder</p>
+      </div>
+      <div class="dir-selectors">
+        <div class="dir-row">
+          <label>Source</label>
+          <input type="text" class="dir-input" id="copy-src" readonly placeholder="Select GoPro SD card folder">
+          <button class="btn btn-sm" id="copy-src-btn">Browse</button>
+        </div>
+        <div class="dir-row">
+          <label>Destination</label>
+          <input type="text" class="dir-input" id="copy-dest" readonly placeholder="Select destination folder">
+          <button class="btn btn-sm" id="copy-dest-btn">Browse</button>
+          <input type="text" class="dir-input folder-name-input" id="copy-new-folder" placeholder="New folder name (optional)">
+        </div>
+      </div>
+      <div class="scan-area" id="copy-scan-area">
+        <button class="btn btn-primary" id="copy-scan-btn" disabled>Scan Source</button>
+      </div>
+      <div class="file-list-area" id="copy-file-area" style="display:none">
+        <div class="file-toolbar">
+          <button class="btn btn-sm" id="copy-select-all">Select All</button>
+          <button class="btn btn-sm" id="copy-select-none">Select None</button>
+          <span class="selection-summary" id="copy-summary"></span>
+        </div>
+        <div class="file-grid" id="copy-file-grid"></div>
+        <button class="btn btn-primary btn-lg" id="copy-start-btn">Start Copy</button>
+      </div>
+      <div class="progress-area" id="copy-progress" style="display:none"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-merge">
+    <div class="view">
+      <div class="view-header">
+        <h2>Merge Videos</h2>
+        <p class="view-desc">Concatenate multiple video files into one</p>
+      </div>
+      <div class="dir-selectors">
+        <div class="dir-row">
+          <label>Folder</label>
+          <input type="text" class="dir-input" id="merge-src" readonly placeholder="Select folder with videos">
+          <button class="btn btn-sm" id="merge-src-btn">Browse</button>
+        </div>
+        <div class="dir-row">
+          <label>Output Name</label>
+          <input type="text" class="dir-input" id="merge-output-name" placeholder="merged-output">
+        </div>
+      </div>
+      <div class="scan-area" id="merge-scan-area">
+        <button class="btn btn-primary" id="merge-scan-btn" disabled>Scan Folder</button>
+      </div>
+      <div class="file-list-area" id="merge-file-area" style="display:none">
+        <div class="file-toolbar">
+          <button class="btn btn-sm" id="merge-select-all">Select All</button>
+          <button class="btn btn-sm" id="merge-select-none">Select None</button>
+          <span class="selection-summary" id="merge-summary"></span>
+        </div>
+        <div class="file-grid" id="merge-file-grid"></div>
+        <div class="compat-result" id="merge-compat"></div>
+        <button class="btn btn-primary btn-lg" id="merge-start-btn">Start Merge</button>
+      </div>
+      <div class="progress-area" id="merge-progress" style="display:none"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-copy-merge">
+    <div class="view">
+      <div class="view-header">
+        <h2>Copy + Merge</h2>
+        <p class="view-desc">Copy from SD card then merge into a single file</p>
+      </div>
+      <div class="dir-selectors">
+        <div class="dir-row">
+          <label>Source</label>
+          <input type="text" class="dir-input" id="cm-src" readonly placeholder="Select GoPro SD card folder">
+          <button class="btn btn-sm" id="cm-src-btn">Browse</button>
+        </div>
+        <div class="dir-row">
+          <label>Destination</label>
+          <input type="text" class="dir-input" id="cm-dest" readonly placeholder="Select destination folder">
+          <button class="btn btn-sm" id="cm-dest-btn">Browse</button>
+          <input type="text" class="dir-input folder-name-input" id="cm-new-folder" placeholder="New folder name (optional)">
+        </div>
+        <div class="dir-row">
+          <label>Output Name</label>
+          <input type="text" class="dir-input" id="cm-output-name" placeholder="merged-output">
+        </div>
+      </div>
+      <div class="scan-area" id="cm-scan-area">
+        <button class="btn btn-primary" id="cm-scan-btn" disabled>Scan Source</button>
+      </div>
+      <div class="file-list-area" id="cm-file-area" style="display:none">
+        <div class="file-toolbar">
+          <button class="btn btn-sm" id="cm-select-all">Select All</button>
+          <button class="btn btn-sm" id="cm-select-none">Select None</button>
+          <span class="selection-summary" id="cm-summary"></span>
+        </div>
+        <div class="file-grid" id="cm-file-grid"></div>
+        <button class="btn btn-primary btn-lg" id="cm-start-btn">Start Copy + Merge</button>
+      </div>
+      <div class="progress-area" id="cm-progress" style="display:none"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-corruption">
+    <div class="view">
+      <div class="view-header">
+        <h2>Check Files</h2>
+        <p class="view-desc">Verify video file integrity</p>
+      </div>
+      <div class="dir-selectors">
+        <div class="dir-row">
+          <label>Folder</label>
+          <input type="text" class="dir-input" id="corr-src" readonly placeholder="Select folder to check">
+          <button class="btn btn-sm" id="corr-src-btn">Browse</button>
+        </div>
+        <div class="dir-row">
+          <label>Mode</label>
+          <select class="dir-input" id="corr-mode">
+            <option value="quick">Quick (metadata only - fast)</option>
+            <option value="full">Full (decode all frames - thorough)</option>
+          </select>
+        </div>
+      </div>
+      <div class="scan-area" id="corr-scan-area">
+        <button class="btn btn-primary" id="corr-scan-btn" disabled>Scan Folder</button>
+      </div>
+      <div class="file-list-area" id="corr-file-area" style="display:none">
+        <div class="file-toolbar">
+          <button class="btn btn-sm" id="corr-select-all">Select All</button>
+          <button class="btn btn-sm" id="corr-select-none">Select None</button>
+          <span class="selection-summary" id="corr-summary"></span>
+        </div>
+        <div class="file-grid" id="corr-file-grid"></div>
+        <button class="btn btn-primary btn-lg" id="corr-start-btn">Start Check</button>
+      </div>
+      <div class="progress-area" id="corr-progress" style="display:none"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-telemetry">
+    <div class="view">
+      <div class="view-header">
+        <h2>Extract Telemetry</h2>
+        <p class="view-desc">Extract GoPro GPS and sensor data from videos</p>
+      </div>
+      <div class="dir-selectors">
+        <div class="dir-row">
+          <label>Source</label>
+          <input type="text" class="dir-input" id="tele-src" readonly placeholder="Select folder with GoPro videos">
+          <button class="btn btn-sm" id="tele-src-btn">Browse</button>
+        </div>
+      </div>
+      <div class="scan-area" id="tele-scan-area">
+        <button class="btn btn-primary" id="tele-scan-btn" disabled>Scan Folder</button>
+      </div>
+      <div class="file-list-area" id="tele-file-area" style="display:none">
+        <div class="file-toolbar">
+          <button class="btn btn-sm" id="tele-select-all">Select All</button>
+          <button class="btn btn-sm" id="tele-select-none">Select None</button>
+          <span class="selection-summary" id="tele-summary"></span>
+        </div>
+        <div class="file-grid" id="tele-file-grid"></div>
+        <button class="btn btn-primary btn-lg" id="tele-start-btn">Extract Telemetry</button>
+      </div>
+      <div class="progress-area" id="tele-progress" style="display:none"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-history">
+    <div class="view">
+      <div class="view-header">
+        <h2>Copy History</h2>
+        <p class="view-desc">Past copy operations</p>
+      </div>
+      <div class="history-list" id="history-list"></div>
+    </div>
+  </template>
+
+  <template id="tmpl-settings">
+    <div class="view">
+      <div class="view-header">
+        <h2>Settings</h2>
+        <p class="view-desc">Configure GoFlow paths and copy behavior</p>
+      </div>
+      <div class="settings-form">
+        <div class="setting-row">
+          <label>GoPro SD Card Path</label>
+          <div class="setting-input-row">
+            <input type="text" class="dir-input" id="set-gopro-dir" placeholder="/media/.../DCIM/100GOPRO">
+            <button class="btn btn-sm" id="set-gopro-browse">Browse</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <label>Videos Root Folder</label>
+          <div class="setting-input-row">
+            <input type="text" class="dir-input" id="set-videos-dir" placeholder="/home/.../Videos">
+            <button class="btn btn-sm" id="set-videos-browse">Browse</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <label>Copy Mode</label>
+          <select class="dir-input" id="set-copy-mode">
+            <option value="fastest">Fastest - kernel-level copy (copyFileSync)</option>
+            <option value="fast">Fast - async streams (16MB buffer)</option>
+            <option value="chunked">Chunked - sync read/write (configurable size)</option>
+          </select>
+        </div>
+        <div class="setting-row" id="set-chunk-row" style="display:none">
+          <label>Chunk Size (MB)</label>
+          <input type="number" class="dir-input" id="set-chunk-size" value="4" min="1" max="256">
+        </div>
+        <button class="btn btn-primary" id="set-save-btn">Save Settings</button>
+        <div class="save-result" id="set-result"></div>
+      </div>
+    </div>
+  </template>
+
+  <script src="components/file-selector.js"></script>
+  <script src="components/progress-panel.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

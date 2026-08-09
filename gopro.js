@@ -17,6 +17,18 @@ if (!isMainThread) {
   process.exit(0);
 }
 
+// ── Check ffmpeg availability ──
+const { checkFFmpegInstalled } = require("./lib/ffmpeg");
+const ffmpegCheck = checkFFmpegInstalled();
+if (!ffmpegCheck.ok) {
+  console.error(`\n\x1b[31m\x1b[1mError: ${ffmpegCheck.missing.join(" and ")} not found.\x1b[0m\n`);
+  console.error(`GoFlow requires ffmpeg to work with video files.\n`);
+  console.error(`Install with:`);
+  console.error(`  \x1b[36m${ffmpegCheck.installHint}\x1b[0m\n`);
+  console.error(`Or run: \x1b[36mnpm install ffmpeg-static ffprobe-static\x1b[0m\n`);
+  process.exit(1);
+}
+
 // ── Config ──
 const CONFIG_PATH = path.join(__dirname, ".goflow.json");
 const HISTORY_PATH = path.join(__dirname, ".goflow-history.json");
