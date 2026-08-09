@@ -1,20 +1,70 @@
 {
   "name": "goflow-gopro",
   "version": "1.0.0",
-  "description": "Terminal-based GoPro video manager — copy, merge, verify, and extract telemetry",
-  "main": "gopro.js",
+  "description": "GoPro video manager — copy, merge, verify, and extract telemetry",
+  "main": "main.js",
   "bin": {
     "goflow": "./gopro.js"
+  },
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:linux": "electron-builder --linux",
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac",
+    "cli": "node gopro.js"
   },
   "keywords": [
     "gopro",
     "video",
     "ffmpeg",
-    "cli",
+    "electron",
     "merge",
     "copy",
     "telemetry"
   ],
-  "author": "",
-  "license": "MIT"
+  "author": {
+    "name": "GoFlow",
+    "email": "goflow@goflow.app"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0"
+  },
+  "devDependencies": {
+    "electron": "^43.3.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.goflow.app",
+    "productName": "GoFlow",
+    "files": [
+      "main.js",
+      "preload.js",
+      "lib/**/*",
+      "ui/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "node_modules/ffmpeg-static/ffmpeg",
+        "to": "bin/ffmpeg"
+      },
+      {
+        "from": "node_modules/ffprobe-static/bin/linux/x64/ffprobe",
+        "to": "bin/ffprobe"
+      }
+    ],
+    "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "AudioVideo"
+    },
+    "win": {
+      "target": ["nsis"]
+    },
+    "mac": {
+      "target": ["dmg"]
+    }
+  }
 }
