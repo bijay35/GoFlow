@@ -2,7 +2,20 @@
 const fs = require("fs");
 const path = require("path");
 const { execSync, spawn } = require("child_process");
+const { Worker, isMainThread, parentPort, workerData } = require("worker_threads");
 const readline = require("readline");
+
+// ── Worker thread: runs copyFileSync off the main thread ──
+if (!isMainThread) {
+  const { src, dst } = workerData;
+  try {
+    fs.copyFileSync(src, dst);
+    parentPort.postMessage({ ok: true });
+  } catch (err) {
+    parentPort.postMessage({ ok: false, error: err.message });
+  }
+  process.exit(0);
+}
 
 // ── Config ──
 const CONFIG_PATH = path.join(__dirname, ".goflow.json");
@@ -11,6 +24,7 @@ const HISTORY_PATH = path.join(__dirname, ".goflow-history.json");
 let GOPRO_DIR = "";
 let VIDEOS_DIR = "";
 let CHUNK_SIZE = 4 * 1024 * 1024; // 4MB default
+let COPY_MODE = "fastest"; // "fastest" | "fast" | "chunked"
 
 function loadConfig() {
   if (fs.existsSync(CONFIG_PATH)) {
@@ -18,6 +32,7 @@ function loadConfig() {
     GOPRO_DIR = config.goproDir || "";
     VIDEOS_DIR = config.videosDir || "";
     CHUNK_SIZE = config.chunkSizeMB ? config.chunkSizeMB * 1024 * 1024 : 4 * 1024 * 1024;
+    COPY_MODE = config.copyMode || "fastest";
     return true;
   }
   return false;
@@ -28,6 +43,7 @@ function saveConfig() {
     goproDir: GOPRO_DIR,
     videosDir: VIDEOS_DIR,
     chunkSizeMB: CHUNK_SIZE / (1024 * 1024),
+    copyMode: COPY_MODE,
   }, null, 2));
 }
 
@@ -431,15 +447,159 @@ function filterAlreadyCopied(filesToCopy, srcDir, destDir) {
   return { skipped, remaining };
 }
 
-// ── Copy a single file with progress ──
-function copySingleFile(file, srcDir, destDir, index, total) {
+// ── Progress bar helper ──
+function renderProgress(fileRead, totalBytes, startTime) {
+  const elapsed = (Date.now() - startTime) / 1000;
+  const speed = elapsed > 0 ? fileRead / elapsed : 0;
+  const speedMBs = (speed / (1024 * 1024)).toFixed(1);
+  const remaining = speed > 0 ? (totalBytes - fileRead) / speed : 0;
+  const eta = formatDuration(remaining);
+
+  const filePct = ((fileRead / totalBytes) * 100).toFixed(1);
+  const cols = process.stdout.columns || 80;
+  const sizeInfo = `${formatSize(fileRead / (1024 * 1024))} / ${formatSize(totalBytes / (1024 * 1024))}`;
+  const speedInfo = `${speedMBs} MB/s  ETA ${eta}`;
+  const fixedLen = `  [] ${filePct}%  ${sizeInfo}  ${speedInfo}`.length;
+  const barWidth = Math.max(10, Math.min(40, cols - fixedLen));
+  const filled = Math.round((fileRead / totalBytes) * barWidth);
+  const bar = `${GREEN}${"█".repeat(filled)}${RESET}${DIM}${"░".repeat(barWidth - filled)}${RESET}`;
+
+  process.stdout.write(
+    `${CLEAR_LINE}  [${bar}] ${filePct}%  ${DIM}${sizeInfo}  ${speedInfo}${RESET}`
+  );
+}
+
+function renderDone(totalBytes, startTime) {
+  const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+  const avgSpeed = (totalBytes / (1024 * 1024) / (elapsed > 0 ? elapsed : 1)).toFixed(1);
+  const barFull = `${GREEN}${"█".repeat(40)}${RESET}`;
+  process.stdout.write(
+    `${CLEAR_LINE}  [${barFull}] 100%  ${GREEN}✔ done${RESET}  ${formatSize(totalBytes / (1024 * 1024))}  ${DIM}${elapsed}s @ ${avgSpeed} MB/s${RESET}\n`
+  );
+  console.log();
+}
+
+// ── Copy mode: fastest (kernel-level copyFileSync in worker thread + polled progress) ──
+function copySingleFileFastest(file, srcDir, destDir, index, total) {
   const src = path.join(srcDir, file.name);
   const dst = path.join(destDir, file.name);
 
-  console.log(`  ${CYAN}[${index + 1}/${total}]${RESET} ${BOLD}${file.name}${RESET}  ${DIM}${formatSize(file.sizeBytes / (1024 * 1024))}${RESET}`);
+  console.log(`  ${CYAN}[${index + 1}/${total}]${RESET} ${BOLD}${file.name}${RESET}  ${DIM}${formatSize(file.sizeBytes / (1024 * 1024))}${RESET}  ${DIM}[fastest]${RESET}`);
 
-  const srcFd = fs.openSync(src, "r");
-  const dstFd = fs.openSync(dst, "w");
+  const startTime = Date.now();
+
+  return new Promise((resolve) => {
+    const worker = new Worker(__filename, { workerData: { src, dst } });
+
+    // Poll destination file size for progress
+    const pollInterval = setInterval(() => {
+      try {
+        const dstStat = fs.statSync(dst);
+        renderProgress(dstStat.size, file.sizeBytes, startTime);
+      } catch {}
+    }, 100);
+
+    worker.on("message", (msg) => {
+      clearInterval(pollInterval);
+
+      if (msg.ok) {
+        try {
+          const stat = fs.statSync(src);
+          fs.utimesSync(dst, stat.atime, stat.mtime);
+        } catch {}
+        renderDone(file.sizeBytes, startTime);
+        resolve(true);
+      } else {
+        const RED = "\x1b[31m";
+        process.stdout.write(
+          `${CLEAR_LINE}  ${RED}✘ FAILED${RESET}  ${file.name}  ${msg.error}\n`
+        );
+        console.log();
+        resolve(false);
+      }
+    });
+
+    worker.on("error", (err) => {
+      clearInterval(pollInterval);
+      const RED = "\x1b[31m";
+      process.stdout.write(
+        `${CLEAR_LINE}  ${RED}✘ FAILED${RESET}  ${file.name}  ${err.message}\n`
+      );
+      console.log();
+      resolve(false);
+    });
+  });
+}
+
+// ── Copy mode: fast (async streams with progress) ──
+function copySingleFileFast(file, srcDir, destDir, index, total) {
+  const src = path.join(srcDir, file.name);
+  const dst = path.join(destDir, file.name);
+
+  console.log(`  ${CYAN}[${index + 1}/${total}]${RESET} ${BOLD}${file.name}${RESET}  ${DIM}${formatSize(file.sizeBytes / (1024 * 1024))}${RESET}  ${DIM}[fast]${RESET}`);
+
+  const startTime = Date.now();
+
+  return new Promise((resolve) => {
+    const readStream = fs.createReadStream(src, { highWaterMark: 16 * 1024 * 1024 });
+    const writeStream = fs.createWriteStream(dst);
+    let transferred = 0;
+
+    readStream.on("data", (chunk) => {
+      transferred += chunk.length;
+      renderProgress(transferred, file.sizeBytes, startTime);
+    });
+
+    readStream.pipe(writeStream);
+
+    writeStream.on("finish", () => {
+      try {
+        const stat = fs.statSync(src);
+        fs.utimesSync(dst, stat.atime, stat.mtime);
+      } catch {}
+      renderDone(file.sizeBytes, startTime);
+      resolve(true);
+    });
+
+    readStream.on("error", (err) => {
+      const RED = "\x1b[31m";
+      process.stdout.write(
+        `${CLEAR_LINE}  ${RED}✘ FAILED${RESET}  ${file.name}  ${err.message}\n`
+      );
+      console.log();
+      resolve(false);
+    });
+
+    writeStream.on("error", (err) => {
+      const RED = "\x1b[31m";
+      process.stdout.write(
+        `${CLEAR_LINE}  ${RED}✘ FAILED${RESET}  ${file.name}  ${err.message}\n`
+      );
+      console.log();
+      resolve(false);
+    });
+  });
+}
+
+// ── Copy mode: chunked (original synchronous chunked copy with progress) ──
+function copySingleFileChunked(file, srcDir, destDir, index, total) {
+  const src = path.join(srcDir, file.name);
+  const dst = path.join(destDir, file.name);
+
+  console.log(`  ${CYAN}[${index + 1}/${total}]${RESET} ${BOLD}${file.name}${RESET}  ${DIM}${formatSize(file.sizeBytes / (1024 * 1024))}${RESET}  ${DIM}[chunked ${CHUNK_SIZE / (1024 * 1024)}MB]${RESET}`);
+
+  let srcFd, dstFd;
+  try {
+    srcFd = fs.openSync(src, "r");
+    dstFd = fs.openSync(dst, "w");
+  } catch (err) {
+    const RED = "\x1b[31m";
+    process.stdout.write(
+      `${CLEAR_LINE}  ${RED}✘ FAILED${RESET}  ${file.name}  ${err.message}\n`
+    );
+    console.log();
+    return false;
+  }
   const buf = Buffer.alloc(CHUNK_SIZE);
   let fileRead = 0;
   const startTime = Date.now();
@@ -450,21 +610,7 @@ function copySingleFile(file, srcDir, destDir, index, total) {
       if (bytesRead === 0) break;
       fs.writeSync(dstFd, buf, 0, bytesRead);
       fileRead += bytesRead;
-
-      const elapsed = (Date.now() - startTime) / 1000;
-      const speed = elapsed > 0 ? fileRead / elapsed : 0;
-      const speedMBs = (speed / (1024 * 1024)).toFixed(1);
-      const remaining = speed > 0 ? (file.sizeBytes - fileRead) / speed : 0;
-      const eta = formatDuration(remaining);
-
-      const filePct = ((fileRead / file.sizeBytes) * 100).toFixed(1);
-      const barWidth = 40;
-      const filled = Math.round((fileRead / file.sizeBytes) * barWidth);
-      const bar = `${GREEN}${"█".repeat(filled)}${RESET}${DIM}${"░".repeat(barWidth - filled)}${RESET}`;
-
-      process.stdout.write(
-        `${CLEAR_LINE}  [${bar}] ${filePct}%  ${DIM}${formatSize(fileRead / (1024 * 1024))} / ${formatSize(file.sizeBytes / (1024 * 1024))}  ${speedMBs} MB/s  ETA ${eta}${RESET}`
-      );
+      renderProgress(fileRead, file.sizeBytes, startTime);
     }
 
     fs.closeSync(srcFd);
@@ -474,13 +620,7 @@ function copySingleFile(file, srcDir, destDir, index, total) {
     const stat = fs.statSync(src);
     fs.utimesSync(dst, stat.atime, stat.mtime);
 
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    const avgSpeed = (file.sizeBytes / (1024 * 1024) / (elapsed > 0 ? elapsed : 1)).toFixed(1);
-    const barFull = `${GREEN}${"█".repeat(40)}${RESET}`;
-    process.stdout.write(
-      `${CLEAR_LINE}  [${barFull}] 100%  ${GREEN}✔ done${RESET}  ${formatSize(file.sizeBytes / (1024 * 1024))}  ${DIM}${elapsed}s @ ${avgSpeed} MB/s${RESET}\n`
-    );
-    console.log();
+    renderDone(file.sizeBytes, startTime);
     return true;
   } catch (err) {
     fs.closeSync(srcFd);
@@ -493,6 +633,114 @@ function copySingleFile(file, srcDir, destDir, index, total) {
     console.log();
     return false;
   }
+}
+
+// ── Copy a single file with progress (dispatches to selected mode) ──
+async function copySingleFile(file, srcDir, destDir, index, total) {
+  switch (COPY_MODE) {
+    case "fastest":
+      return await copySingleFileFastest(file, srcDir, destDir, index, total);
+    case "fast":
+      return await copySingleFileFast(file, srcDir, destDir, index, total);
+    case "chunked":
+      return copySingleFileChunked(file, srcDir, destDir, index, total);
+    default:
+      return await copySingleFileFastest(file, srcDir, destDir, index, total);
+  }
+}
+
+// ── Post-copy integrity check: verify, delete corrupted, recopy ──
+const MAX_RECOPY_ATTEMPTS = 3;
+
+async function verifyCopiedFiles(copiedFiles, srcDir, destDir) {
+  const RED = "\x1b[31m";
+
+  console.log(`\n${BOLD}Verifying ${copiedFiles.length} copied files...${RESET}\n`);
+
+  let healthy = 0;
+  let corruptedFiles = [];
+
+  for (let i = 0; i < copiedFiles.length; i++) {
+    const file = copiedFiles[i];
+    const dstPath = path.join(destDir, file.name);
+
+    process.stdout.write(
+      `${CLEAR_LINE}  ${DIM}[${i + 1}/${copiedFiles.length}]${RESET} ${file.name}  ${DIM}checking...${RESET}`
+    );
+
+    const result = checkQuick(dstPath);
+
+    if (result.ok) {
+      healthy++;
+      process.stdout.write(
+        `${CLEAR_LINE}  ${GREEN}✔${RESET} ${file.name}  ${DIM}${formatSize(file.sizeMB)}${RESET}\n`
+      );
+    } else {
+      corruptedFiles.push(file);
+      process.stdout.write(
+        `${CLEAR_LINE}  ${RED}✘${RESET} ${BOLD}${file.name}${RESET}  ${RED}CORRUPTED${RESET}\n`
+      );
+    }
+  }
+
+  if (corruptedFiles.length === 0) {
+    console.log(`\n${GREEN}${BOLD}All ${healthy} files verified — no corruption detected${RESET}\n`);
+    return;
+  }
+
+  console.log(`\n${DIM}${"─".repeat(60)}${RESET}`);
+  console.log(`  ${GREEN}${BOLD}${healthy}${RESET} healthy    ${RED}${BOLD}${corruptedFiles.length}${RESET} corrupted\n`);
+
+  // Auto-recopy corrupted files
+  for (let attempt = 1; attempt <= MAX_RECOPY_ATTEMPTS && corruptedFiles.length > 0; attempt++) {
+    console.log(`${BOLD}Recopy attempt ${attempt}/${MAX_RECOPY_ATTEMPTS} — ${corruptedFiles.length} file(s)${RESET}\n`);
+
+    // Delete corrupted copies
+    for (const file of corruptedFiles) {
+      const dstPath = path.join(destDir, file.name);
+      try {
+        fs.unlinkSync(dstPath);
+        console.log(`  ${RED}✘${RESET} Deleted corrupted ${file.name}`);
+      } catch {}
+    }
+    console.log();
+
+    // Recopy from source
+    for (let i = 0; i < corruptedFiles.length; i++) {
+      await copySingleFile(corruptedFiles[i], srcDir, destDir, i, corruptedFiles.length);
+    }
+
+    // Re-verify
+    const stillCorrupted = [];
+    console.log(`\n${DIM}Re-verifying...${RESET}\n`);
+
+    for (const file of corruptedFiles) {
+      const dstPath = path.join(destDir, file.name);
+      const result = checkQuick(dstPath);
+
+      if (result.ok) {
+        healthy++;
+        process.stdout.write(`  ${GREEN}✔${RESET} ${file.name}  ${DIM}fixed${RESET}\n`);
+      } else {
+        stillCorrupted.push(file);
+        process.stdout.write(`  ${RED}✘${RESET} ${file.name}  ${RED}still corrupted${RESET}\n`);
+      }
+    }
+
+    corruptedFiles = stillCorrupted;
+
+    if (corruptedFiles.length === 0) {
+      console.log(`\n${GREEN}${BOLD}All files now verified — corruption fixed${RESET}\n`);
+      return;
+    }
+  }
+
+  // Exhausted retries
+  console.log(`\n${RED}${BOLD}${corruptedFiles.length} file(s) still corrupted after ${MAX_RECOPY_ATTEMPTS} attempts:${RESET}`);
+  for (const file of corruptedFiles) {
+    console.log(`  ${RED}✘${RESET} ${file.name}`);
+  }
+  console.log(`\n${YELLOW}These files may be corrupted on the source. Try a full decode check on the SD card.${RESET}\n`);
 }
 
 // ── Pick existing sibling folder ──
@@ -525,13 +773,15 @@ async function copyWithProgress(filesToCopy, srcDir, destDir) {
   const totalSize = filesToCopy.reduce((s, f) => s + f.sizeBytes, 0);
   let copied = 0;
   let failed = 0;
+  const successfullyCopied = [];
 
   console.log(`\n${BOLD}Copying ${filesToCopy.length} files to ${destDir}${RESET}\n`);
 
   for (let i = 0; i < filesToCopy.length; i++) {
-    const ok = copySingleFile(filesToCopy[i], srcDir, destDir, i, filesToCopy.length);
+    const ok = await copySingleFile(filesToCopy[i], srcDir, destDir, i, filesToCopy.length);
     if (ok) {
       copied++;
+      successfullyCopied.push(filesToCopy[i]);
     } else {
       failed++;
 
@@ -578,13 +828,17 @@ async function copyWithProgress(filesToCopy, srcDir, destDir) {
 
         // Copy remaining files to the resume dir
         for (let j = 0; j < remaining.length; j++) {
-          const ok2 = copySingleFile(remaining[j], srcDir, resumeDir, copied + j, filesToCopy.length);
+          const ok2 = await copySingleFile(remaining[j], srcDir, resumeDir, copied + j, filesToCopy.length);
           if (ok2) copied++;
           else failed++;
         }
 
         console.log(`${DIM}${"─".repeat(60)}${RESET}`);
         console.log(`  ${GREEN}${BOLD}${copied} files copied${RESET}${failed > 0 ? `  ${YELLOW}${failed} failed${RESET}` : ""}  ${formatSize(totalSize / (1024 * 1024))}`);
+
+        if (successfullyCopied.length > 0) {
+          await verifyCopiedFiles(successfullyCopied, srcDir, resumeDir);
+        }
         return { copied, failed, destDir: resumeDir };
       } else if (actionIdx === 1) {
         // Retry
@@ -604,6 +858,10 @@ async function copyWithProgress(filesToCopy, srcDir, destDir) {
 
   console.log(`${DIM}${"─".repeat(60)}${RESET}`);
   console.log(`  ${GREEN}${BOLD}All ${copied} files copied${RESET}  ${formatSize(totalSize / (1024 * 1024))}`);
+
+  if (successfullyCopied.length > 0) {
+    await verifyCopiedFiles(successfullyCopied, srcDir, destDir);
+  }
   return { copied, failed, destDir };
 }
 
@@ -974,8 +1232,22 @@ async function setupConfig() {
 
   const goproDir = await askText("GoPro SD card path (e.g. /media/vzk/018D-D424/DCIM/100GOPRO):", GOPRO_DIR);
   const videosDir = await askText("Videos root folder (for sibling folders):", VIDEOS_DIR);
-  const currentChunkMB = CHUNK_SIZE / (1024 * 1024);
-  const chunkInput = await askText(`Copy chunk size in MB (higher = faster on SSDs):`, String(currentChunkMB));
+
+  const copyModes = ["fastest", "fast", "chunked"];
+  const copyModeDescriptions = [
+    "Fastest  — kernel-level copy (copyFileSync), no per-chunk progress bar",
+    "Fast     — async streams with progress bar (16MB buffer)",
+    "Chunked  — sync read/write with progress bar (configurable chunk size)",
+  ];
+  const currentModeIdx = Math.max(0, copyModes.indexOf(COPY_MODE));
+  console.log(`\n${DIM}Current copy mode: ${COPY_MODE}${RESET}\n`);
+  const modeIdx = await selectOne("Copy mode:", copyModeDescriptions);
+  const selectedMode = copyModes[modeIdx];
+
+  let chunkInput = String(CHUNK_SIZE / (1024 * 1024));
+  if (selectedMode === "chunked") {
+    chunkInput = await askText(`Copy chunk size in MB (higher = faster on SSDs):`, chunkInput);
+  }
 
   if (!goproDir || !videosDir) {
     console.log(`${YELLOW}Both paths are required.${RESET}`);
@@ -984,6 +1256,7 @@ async function setupConfig() {
 
   GOPRO_DIR = goproDir;
   VIDEOS_DIR = videosDir;
+  COPY_MODE = selectedMode;
   const parsedChunk = parseFloat(chunkInput);
   if (parsedChunk > 0) CHUNK_SIZE = parsedChunk * 1024 * 1024;
   saveConfig();
