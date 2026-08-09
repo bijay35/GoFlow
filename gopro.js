@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 const fs = require("fs");
 const path = require("path");
 const { execSync, spawn } = require("child_process");
@@ -5,22 +6,172 @@ const readline = require("readline");
 
 // ── Config ──
 const CONFIG_PATH = path.join(__dirname, ".goflow.json");
+const HISTORY_PATH = path.join(__dirname, ".goflow-history.json");
 
 let GOPRO_DIR = "";
 let VIDEOS_DIR = "";
+let CHUNK_SIZE = 4 * 1024 * 1024; // 4MB default
 
 function loadConfig() {
   if (fs.existsSync(CONFIG_PATH)) {
     const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
     GOPRO_DIR = config.goproDir || "";
     VIDEOS_DIR = config.videosDir || "";
+    CHUNK_SIZE = config.chunkSizeMB ? config.chunkSizeMB * 1024 * 1024 : 4 * 1024 * 1024;
     return true;
   }
   return false;
 }
 
 function saveConfig() {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify({ goproDir: GOPRO_DIR, videosDir: VIDEOS_DIR }, null, 2));
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify({
+    goproDir: GOPRO_DIR,
+    videosDir: VIDEOS_DIR,
+    chunkSizeMB: CHUNK_SIZE / (1024 * 1024),
+  }, null, 2));
+}
+
+// ── History ──
+function loadHistory() {
+  if (fs.existsSync(HISTORY_PATH)) {
+    return JSON.parse(fs.readFileSync(HISTORY_PATH, "utf-8"));
+  }
+  return [];
+}
+
+function saveHistory(history) {
+  fs.writeFileSync(HISTORY_PATH, JSON.stringify(history, null, 2));
+}
+
+function logCopyToHistory(files, srcDir, destDir) {
+  const history = loadHistory();
+  history.push({
+    timestamp: new Date().toISOString(),
+    action: "copy",
+    source: srcDir,
+    destination: destDir,
+    files: files.map((f) => ({
+      name: f.name,
+      sizeMB: Math.round(f.sizeMB * 10) / 10,
+      durationSec: Math.round(f.durationSec),
+    })),
+    totalFiles: files.length,
+    totalSizeMB: Math.round(files.reduce((s, f) => s + f.sizeMB, 0) * 10) / 10,
+  });
+  saveHistory(history);
+}
+
+function showHistory() {
+  const history = loadHistory();
+  if (history.length === 0) {
+    console.log(`\n${YELLOW}No history yet.${RESET}\n`);
+    return;
+  }
+
+  console.log(`\n${BOLD}Copy History${RESET} (${history.length} entries)\n`);
+  for (const entry of history.slice(-20).reverse()) {
+    const date = new Date(entry.timestamp);
+    const dateStr = date.toLocaleDateString();
+    const timeStr = date.toLocaleTimeString();
+    console.log(`  ${CYAN}${dateStr} ${timeStr}${RESET}`);
+    console.log(`    ${entry.totalFiles} files  ${formatSize(entry.totalSizeMB)}  →  ${entry.destination}`);
+    console.log();
+  }
+}
+
+// ── Telemetry extraction ──
+function extractTelemetry(filePath, outputDir) {
+  const baseName = path.basename(filePath, path.extname(filePath));
+  const results = [];
+
+  // Check for GoPro metadata stream (typically stream 3 — GoPro MET)
+  try {
+    const probe = execSync(
+      `ffprobe -v quiet -show_streams -of json "${filePath}"`,
+      { encoding: "utf-8" }
+    );
+    const streams = JSON.parse(probe).streams || [];
+    const dataStreams = streams.filter(
+      (s) => s.codec_type === "data" || s.codec_tag_string === "gpmd"
+    );
+
+    if (dataStreams.length === 0) {
+      return { found: false, files: [] };
+    }
+
+    // Extract raw GoPro metadata binary stream
+    for (const stream of dataStreams) {
+      const tag = stream.codec_tag_string || stream.codec_name || "data";
+      const outFile = path.join(outputDir, `${baseName}_telemetry_${tag}.bin`);
+      try {
+        execSync(
+          `ffmpeg -v quiet -y -i "${filePath}" -map 0:${stream.index} -f rawvideo "${outFile}"`,
+          { encoding: "utf-8", timeout: 60000 }
+        );
+        if (fs.existsSync(outFile) && fs.statSync(outFile).size > 0) {
+          results.push(outFile);
+        }
+      } catch {
+        // Stream extraction failed, skip
+      }
+    }
+
+    // Also extract metadata as JSON sidecar via ffprobe
+    const jsonFile = path.join(outputDir, `${baseName}_metadata.json`);
+    try {
+      const metadata = execSync(
+        `ffprobe -v quiet -show_format -show_streams -of json "${filePath}"`,
+        { encoding: "utf-8" }
+      );
+      fs.writeFileSync(jsonFile, metadata);
+      results.push(jsonFile);
+    } catch {
+      // JSON extraction failed, skip
+    }
+
+    return { found: true, files: results };
+  } catch {
+    return { found: false, files: [] };
+  }
+}
+
+async function runTelemetryExtraction(filesToExtract, srcDir, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+
+  console.log(`\n${BOLD}Extracting telemetry from ${filesToExtract.length} files${RESET}\n`);
+
+  let extracted = 0;
+  let noData = 0;
+
+  for (let i = 0; i < filesToExtract.length; i++) {
+    const file = filesToExtract[i];
+    const filePath = path.join(srcDir, file.name);
+
+    process.stdout.write(
+      `${CLEAR_LINE}  ${DIM}[${i + 1}/${filesToExtract.length}]${RESET} ${file.name}  ${DIM}extracting...${RESET}`
+    );
+
+    const result = extractTelemetry(filePath, destDir);
+
+    if (result.found && result.files.length > 0) {
+      extracted++;
+      process.stdout.write(
+        `${CLEAR_LINE}  ${GREEN}✔${RESET} ${file.name}  ${DIM}${result.files.length} sidecar file(s)${RESET}\n`
+      );
+    } else {
+      noData++;
+      process.stdout.write(
+        `${CLEAR_LINE}  ${DIM}–${RESET} ${file.name}  ${DIM}no telemetry data${RESET}\n`
+      );
+    }
+  }
+
+  console.log(`\n${DIM}${"─".repeat(60)}${RESET}`);
+  console.log(`  ${GREEN}${BOLD}${extracted}${RESET} files with telemetry    ${DIM}${noData} without${RESET}`);
+  if (extracted > 0) {
+    console.log(`  ${DIM}Sidecar files saved to: ${destDir}${RESET}`);
+  }
+  console.log();
 }
 
 // ── Colors ──
@@ -289,16 +440,22 @@ function copySingleFile(file, srcDir, destDir, index, total) {
 
   const srcFd = fs.openSync(src, "r");
   const dstFd = fs.openSync(dst, "w");
-  const chunkSize = 4 * 1024 * 1024; // 4MB chunks
-  const buf = Buffer.alloc(chunkSize);
+  const buf = Buffer.alloc(CHUNK_SIZE);
   let fileRead = 0;
+  const startTime = Date.now();
 
   try {
     while (true) {
-      const bytesRead = fs.readSync(srcFd, buf, 0, chunkSize);
+      const bytesRead = fs.readSync(srcFd, buf, 0, CHUNK_SIZE);
       if (bytesRead === 0) break;
       fs.writeSync(dstFd, buf, 0, bytesRead);
       fileRead += bytesRead;
+
+      const elapsed = (Date.now() - startTime) / 1000;
+      const speed = elapsed > 0 ? fileRead / elapsed : 0;
+      const speedMBs = (speed / (1024 * 1024)).toFixed(1);
+      const remaining = speed > 0 ? (file.sizeBytes - fileRead) / speed : 0;
+      const eta = formatDuration(remaining);
 
       const filePct = ((fileRead / file.sizeBytes) * 100).toFixed(1);
       const barWidth = 40;
@@ -306,7 +463,7 @@ function copySingleFile(file, srcDir, destDir, index, total) {
       const bar = `${GREEN}${"█".repeat(filled)}${RESET}${DIM}${"░".repeat(barWidth - filled)}${RESET}`;
 
       process.stdout.write(
-        `${CLEAR_LINE}  [${bar}] ${filePct}%  ${DIM}${formatSize(fileRead / (1024 * 1024))} / ${formatSize(file.sizeBytes / (1024 * 1024))}${RESET}`
+        `${CLEAR_LINE}  [${bar}] ${filePct}%  ${DIM}${formatSize(fileRead / (1024 * 1024))} / ${formatSize(file.sizeBytes / (1024 * 1024))}  ${speedMBs} MB/s  ETA ${eta}${RESET}`
       );
     }
 
@@ -317,9 +474,11 @@ function copySingleFile(file, srcDir, destDir, index, total) {
     const stat = fs.statSync(src);
     fs.utimesSync(dst, stat.atime, stat.mtime);
 
+    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+    const avgSpeed = (file.sizeBytes / (1024 * 1024) / (elapsed > 0 ? elapsed : 1)).toFixed(1);
     const barFull = `${GREEN}${"█".repeat(40)}${RESET}`;
     process.stdout.write(
-      `${CLEAR_LINE}  [${barFull}] 100%  ${GREEN}✔ done${RESET}  ${formatSize(file.sizeBytes / (1024 * 1024))}\n`
+      `${CLEAR_LINE}  [${barFull}] 100%  ${GREEN}✔ done${RESET}  ${formatSize(file.sizeBytes / (1024 * 1024))}  ${DIM}${elapsed}s @ ${avgSpeed} MB/s${RESET}\n`
     );
     console.log();
     return true;
@@ -815,6 +974,8 @@ async function setupConfig() {
 
   const goproDir = await askText("GoPro SD card path (e.g. /media/vzk/018D-D424/DCIM/100GOPRO):", GOPRO_DIR);
   const videosDir = await askText("Videos root folder (for sibling folders):", VIDEOS_DIR);
+  const currentChunkMB = CHUNK_SIZE / (1024 * 1024);
+  const chunkInput = await askText(`Copy chunk size in MB (higher = faster on SSDs):`, String(currentChunkMB));
 
   if (!goproDir || !videosDir) {
     console.log(`${YELLOW}Both paths are required.${RESET}`);
@@ -823,6 +984,8 @@ async function setupConfig() {
 
   GOPRO_DIR = goproDir;
   VIDEOS_DIR = videosDir;
+  const parsedChunk = parseFloat(chunkInput);
+  if (parsedChunk > 0) CHUNK_SIZE = parsedChunk * 1024 * 1024;
   saveConfig();
   console.log(`\n${GREEN}✔ Config saved to ${CONFIG_PATH}${RESET}\n`);
 }
@@ -846,12 +1009,61 @@ async function main() {
     "Merge videos",
     "Copy + Merge videos",
     "Check corruption",
+    "Extract telemetry",
+    "View history",
     "Settings",
   ]);
 
-  if (featureIdx === 4) {
+  if (featureIdx === 6) {
     await setupConfig();
     return main();
+  }
+
+  if (featureIdx === 5) {
+    showHistory();
+    return;
+  }
+
+  if (featureIdx === 4) {
+    // Telemetry extraction flow
+    const sourceIdx = await selectOne("Extract telemetry from:", [
+      "GoPro SD card",
+      "Existing folder",
+    ]);
+
+    let teleSrcDir;
+    let teleFiles;
+
+    if (sourceIdx === 0) {
+      const { selectedFiles } = await selectDateAndVideos();
+      teleSrcDir = GOPRO_DIR;
+      teleFiles = selectedFiles;
+    } else {
+      teleSrcDir = await pickExistingFolder();
+      if (!teleSrcDir) {
+        console.log(`${YELLOW}No folder selected. Exiting.${RESET}`);
+        process.exit(0);
+      }
+      const mp4s = fs.readdirSync(teleSrcDir)
+        .filter((f) => f.toLowerCase().endsWith(".mp4"))
+        .sort();
+      if (mp4s.length === 0) {
+        console.log(`${YELLOW}No MP4 files found. Exiting.${RESET}`);
+        process.exit(0);
+      }
+      teleFiles = mp4s.map((name) => {
+        const stat = fs.statSync(path.join(teleSrcDir, name));
+        const { orientation, durationSec } = getVideoInfo(path.join(teleSrcDir, name));
+        return { name, sizeMB: stat.size / (1024 * 1024), sizeBytes: stat.size, durationSec, orientation };
+      });
+    }
+
+    const teleDestDir = sourceIdx === 0
+      ? path.join(VIDEOS_DIR, "telemetry")
+      : path.join(teleSrcDir, "telemetry");
+
+    await runTelemetryExtraction(teleFiles, teleSrcDir, teleDestDir);
+    return;
   }
 
   if (featureIdx === 3) {
@@ -1077,12 +1289,14 @@ async function main() {
       const result = await copyWithProgress(remaining, GOPRO_DIR, destDir);
       finalDestDir = result.destDir;
       console.log(`\n${GREEN}${BOLD}Copy done!${RESET} ${result.copied} files copied, ${skipped.length} skipped\n`);
+      if (result.copied > 0) logCopyToHistory(remaining.filter((_, i) => i < result.copied), GOPRO_DIR, finalDestDir);
     }
   } else {
     // New folder — copy all
     const result = await copyWithProgress(selectedFiles, GOPRO_DIR, destDir);
     finalDestDir = result.destDir;
     console.log(`\n${GREEN}${BOLD}Copy done!${RESET} ${result.copied} files copied to ${finalDestDir}\n`);
+    if (result.copied > 0) logCopyToHistory(selectedFiles.slice(0, result.copied), GOPRO_DIR, finalDestDir);
   }
 
   if (doMerge) {

@@ -1,0 +1,20 @@
+{
+  "name": "goflow-gopro",
+  "version": "1.0.0",
+  "description": "Terminal-based GoPro video manager — copy, merge, verify, and extract telemetry",
+  "main": "gopro.js",
+  "bin": {
+    "goflow": "./gopro.js"
+  },
+  "keywords": [
+    "gopro",
+    "video",
+    "ffmpeg",
+    "cli",
+    "merge",
+    "copy",
+    "telemetry"
+  ],
+  "author": "",
+  "license": "MIT"
+}
