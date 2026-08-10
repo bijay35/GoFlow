@@ -287,30 +287,85 @@ function initTelemetryView() {
 }
 
 // ── History View ──
+const actionLabels = {
+  copy: "Copy",
+  merge: "Merge",
+  "corruption-check": "Corruption Check",
+  telemetry: "Telemetry",
+};
+
+const actionColors = {
+  copy: "var(--accent)",
+  merge: "var(--green)",
+  "corruption-check": "var(--yellow)",
+  telemetry: "var(--text)",
+};
+
+function renderHistoryEntry(entry) {
+  const date = new Date(entry.timestamp);
+  const action = entry.action || "copy";
+  const label = actionLabels[action] || action;
+  const color = actionColors[action] || "var(--text)";
+
+  let details = "";
+  switch (action) {
+    case "copy":
+      details = `
+        <span>${entry.totalFiles} files</span>
+        <span>${formatSizeMB(entry.totalSizeMB)}</span>
+        <span>${entry.source} &rarr; ${entry.destination}</span>
+      `;
+      break;
+    case "merge":
+      details = `
+        <span>${entry.totalFiles} files merged</span>
+        ${entry.outputSizeMB ? `<span>${formatSizeMB(entry.outputSizeMB)}</span>` : ""}
+        ${entry.outputDuration ? `<span>${entry.outputDuration}</span>` : ""}
+        <span>${entry.outputPath}</span>
+      `;
+      break;
+    case "corruption-check":
+      details = `
+        <span>${entry.totalFiles} files checked (${entry.mode})</span>
+        <span style="color:var(--green)">${entry.healthy} healthy</span>
+        ${entry.corrupted > 0 ? `<span style="color:var(--red)">${entry.corrupted} corrupted</span>` : ""}
+        <span>${entry.source}</span>
+      `;
+      break;
+    case "telemetry":
+      details = `
+        <span>${entry.totalFiles} files scanned</span>
+        <span>${entry.extracted} with telemetry</span>
+        <span>${entry.noData} without</span>
+        <span>${entry.destination}</span>
+      `;
+      break;
+    default:
+      details = `<span>${entry.totalFiles || 0} files</span>`;
+  }
+
+  return `
+    <div class="history-entry">
+      <div class="history-date">
+        <span class="badge" style="background:${color}20;color:${color}">${label}</span>
+        ${date.toLocaleDateString()} ${date.toLocaleTimeString()}
+      </div>
+      <div class="history-details">${details}</div>
+    </div>
+  `;
+}
+
 async function initHistoryView() {
   const list = document.getElementById("history-list");
   const history = await window.goflow.getHistory();
 
   if (history.length === 0) {
-    list.innerHTML = '<div class="history-empty">No copy history yet</div>';
+    list.innerHTML = '<div class="history-empty">No history yet</div>';
     return;
   }
 
-  const entries = history.slice(-20).reverse();
-  for (const entry of entries) {
-    const date = new Date(entry.timestamp);
-    const div = document.createElement("div");
-    div.className = "history-entry";
-    div.innerHTML = `
-      <div class="history-date">${date.toLocaleDateString()} ${date.toLocaleTimeString()}</div>
-      <div class="history-details">
-        <span>${entry.totalFiles} files</span>
-        <span>${formatSizeMB(entry.totalSizeMB)}</span>
-        <span>${entry.destination}</span>
-      </div>
-    `;
-    list.appendChild(div);
-  }
+  const entries = history.slice(-30).reverse();
+  list.innerHTML = entries.map(renderHistoryEntry).join("");
 }
 
 // ── Settings View ──

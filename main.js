@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const { getConfig, saveConfig } = require("./lib/config");
-const { loadHistory, logCopyToHistory } = require("./lib/history");
+const { loadHistory, logCopyToHistory, logMergeToHistory, logCorruptionCheckToHistory, logTelemetryToHistory } = require("./lib/history");
 const { scanDirectory, getVideoInfo, listSubdirectories } = require("./lib/scanner");
 const { copyWithProgress, filterAlreadyCopied } = require("./lib/copy");
 const { checkMergeCompatibility, mergeVideos, verifyMergedFile } = require("./lib/merge");
@@ -164,6 +164,7 @@ ipcMain.on("merge:start", async (event, { files, srcDir, outputName }) => {
   try {
     const outputPath = await mergeVideos(files, srcDir, outputName, onProgress);
     const verifyResult = verifyMergedFile(outputPath);
+    logMergeToHistory(files, outputPath, verifyResult.details);
     sendProgress(event, { type: "job-done", outputPath, verify: verifyResult });
   } catch (err) {
     sendProgress(event, { type: "error", error: err.message });
@@ -195,6 +196,7 @@ ipcMain.on("copy-merge:start", async (event, { files, srcDir, destDir, outputNam
     sendProgress(event, { type: "merge-starting" });
     const outputPath = await mergeVideos(files, destDir, outputName, onProgress);
     const verifyResult = verifyMergedFile(outputPath);
+    logMergeToHistory(files, outputPath, verifyResult.details);
     sendProgress(event, { type: "job-done", outputPath, verify: verifyResult });
   } catch (err) {
     sendProgress(event, { type: "error", error: err.message });
@@ -233,6 +235,7 @@ ipcMain.on("corruption:start", async (event, { files, srcDir, mode }) => {
     }
   }
 
+  logCorruptionCheckToHistory(files, srcDir, mode, healthy.length, corrupted.length);
   sendProgress(event, { type: "job-done", healthy: healthy.length, corrupted: corrupted.length, corruptedFiles: corrupted });
   activeJob = null;
 });
@@ -244,6 +247,7 @@ ipcMain.on("telemetry:start", async (event, { files, srcDir, destDir }) => {
 
   try {
     const result = await runTelemetryExtraction(files, srcDir, destDir, onProgress);
+    logTelemetryToHistory(files, srcDir, destDir, result.extracted, result.noData);
     sendProgress(event, { type: "job-done", ...result });
   } catch (err) {
     sendProgress(event, { type: "error", error: err.message });
